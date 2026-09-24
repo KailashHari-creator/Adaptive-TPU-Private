@@ -1,18 +1,27 @@
-# Block Vivado UI and build directory outputs
+# Vivado project/build outputs
 *.xpr
 *.runs/
 *.srcs/
+*.gen/
 *.hw/
 *.sim/
 *.ip_user_files/
+.Xil/
 
-# Block logs and temporary journals
+# Vivado logs/journals
 *.log
 *.jou
 *.str
 *.ini
-.Xil/
 
-# OS/System clutter
+# Icarus / simulation outputs
+*.vcd
+*_test
+*_compile
+*.out
+a.out
+
+# OS/editor clutter
 .DS_Store
 Thumbs.db
+*~
