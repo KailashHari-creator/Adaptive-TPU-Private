@@ -1,0 +1,68 @@
+name: Build Adaptive TPU Recovery Kit
+
+on:
+  push:
+    branches:
+      - recovery-kit-2026-09-25
+
+jobs:
+  recovery-zip:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout recovery branch
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Assemble recovery kit
+        shell: bash
+        run: |
+          set -euo pipefail
+          KIT=Adaptive_TPU_Recovery_Kit_2026-09-25
+          mkdir -p "$KIT"
+
+          cp -a adaptive_rtl "$KIT/"
+          cp -a adaptive_sim "$KIT/"
+          cp -a prod_rtl "$KIT/"
+          cp -a sim "$KIT/"
+          cp -a constraints "$KIT/"
+          cp -a recovery "$KIT/"
+
+          cp README.md "$KIT/"
+          cp CONTRIBUTING.md "$KIT/"
+
+          mkdir -p "$KIT/doc"
+          cp doc/WEDNESDAY_DFX_MILESTONE.md "$KIT/doc/"
+
+          mkdir -p "$KIT/vivado/manual_dfx"
+          cp vivado/manual_dfx/adaptive_tpu_demo_new.xpr "$KIT/vivado/manual_dfx/"
+          cp vivado/manual_dfx/adaptive_tpu_demo_new_project_archive.zip "$KIT/vivado/manual_dfx/"
+
+          mkdir -p "$KIT/vivado/ps_control_wip"
+          cp vivado/ps_control_wip/adaptive_tpu_ps_dfx.xpr "$KIT/vivado/ps_control_wip/"
+
+          mkdir -p "$KIT/artifacts/zedboard_manual_dfx"
+          cp artifacts/zedboard_manual_dfx/* "$KIT/artifacts/zedboard_manual_dfx/"
+
+          cat > "$KIT/START_HERE.txt" <<'EOF'
+          START HERE:
+          1. Read recovery/RECOVERY_GUIDE.md.
+          2. Safest fallback is the known-good manual DFX project/archive and bitstreams.
+          3. For the stronger demo, rebuild the PS-controlled design using
+             recovery/create_ps_ctrl_bd.tcl + recovery/ps_tpu_top.sv.
+          4. Use recovery/vitis/ps_dfx_console_known_good.c in Vitis.
+          5. PCAP code is experimental and is NOT the reliable demo path yet.
+          EOF
+
+          zip -qr "${KIT}.zip" "$KIT"
+
+          echo "Generated:"
+          ls -lh "${KIT}.zip"
+
+      - name: Upload recovery ZIP
+        uses: actions/upload-artifact@v4
+        with:
+          name: Adaptive_TPU_Recovery_Kit_2026-09-25
+          path: Adaptive_TPU_Recovery_Kit_2026-09-25.zip
+          if-no-files-found: error
+          compression-level: 0
