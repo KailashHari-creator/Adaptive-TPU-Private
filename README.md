@@ -113,3 +113,7 @@ The verified hardware milestone used **Vivado 2020.1** on **XC7Z020-CLG484-1 / Z
 - `dfx_static_top.sv` is the earlier PL-only DFX proof shell, not the preferred physical-board top.
 - SW0 is a prototype isolation mechanism. A future autonomous design should use a proper DFX decoupling strategy.
 - Operand memories currently live inside each RM, so operands are loaded after reconfiguration.
+
+## Tiled matrix multiplication
+
+See [Tiled matrix multiplication on ZedBoard](doc/matrix-tiling.md) for the matrix-shell build, Vitis console commands, and a worked UART input.
