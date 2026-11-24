@@ -45,6 +45,9 @@ the ARM accumulates and prints signed 96-bit values.
    with `scripts/pcap_convert_int32_template.tcl`, set its actual byte
    size in the firmware, and stage it at `0x10000000` before pressing `3`.
 
+See the [lab bring-up and recovery steps](zedboard-lab-bringup.md) for
+commands for XSA export, JTAG and INT32 PCAP staging.
+
 ## Enter your own matrices
 
 Press `g` and enter positive dimensions as `M K N`. Enter `M × K`
