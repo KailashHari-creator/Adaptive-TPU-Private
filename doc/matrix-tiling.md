@@ -23,6 +23,8 @@ result buffer. The shell recognizes a single START per GPIO assertion.
 The result path sign-extends the complete 65-bit FPGA tile result and
 the ARM accumulates and prints signed 96-bit values.
 
+For automatic selection and reconfiguration from Python, see the [TPU runtime](tpu-runtime.md).
+
 ## Build and run
 
 1. Create a Vivado 2020.1 ZedBoard project targeting `xc7z020clg484-1`.

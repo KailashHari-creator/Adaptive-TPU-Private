@@ -9,6 +9,7 @@
  *   axi_gpio_3 : ch1 result_meta in
  *
  * Commands:
+ *   @ = versioned UART API (INFO and MATMUL)
  *   p = compact status
  *   t = reset/reload and run original deterministic PL self-test
  *   m = ARM loads complete A/B matrices over AXI, FPGA computes, ARM reads
@@ -26,6 +27,7 @@
  */
 
 #include <ctype.h>
+#include <errno.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -39,6 +41,8 @@
 #include "xil_cache.h"
 #include "xil_io.h"
 #include "xil_types.h"
+#include "xtime_l.h"
+#include "xuartps_hw.h"
 
 #define GPIO_CMD_DEVICE_ID     XPAR_AXI_GPIO_0_DEVICE_ID
 #define GPIO_HOST_DEVICE_ID    XPAR_AXI_GPIO_1_DEVICE_ID
@@ -258,20 +262,22 @@ static size_t tile_extent(size_t remaining, size_t tile)
     return remaining < tile ? remaining : tile;
 }
 
-/* Matrices are row-major. The caller owns storage and validates dimensions
- * and operand ranges before entering host mode.
- */
-static int multiply_tiled(const s32 *a, const s32 *b, MatrixSum *c,
-                          size_t m, size_t k, size_t n, u32 rm)
+typedef int (*LoadTile)(void *ctx, size_t row, size_t col, size_t inner,
+                        size_t rows, size_t depth, size_t cols,
+                        s32 a[MAX_TILE][MAX_TILE], s32 b[MAX_TILE][MAX_TILE]);
+typedef int (*SaveTile)(void *ctx, size_t row, size_t col, size_t rows,
+                        size_t cols, MatrixSum c[MAX_TILE][MAX_TILE]);
+
+static int execute_tiles(size_t m, size_t k, size_t n, u32 rm, void *ctx,
+                         LoadTile load, SaveTile save, u64 *core_ticks)
 {
     size_t tile = (size_t)host_tile_size(rm);
     u32 status = XGpio_DiscreteRead(&GpioCmd, 2);
+    int ok = 0;
 
     if (!tile || (status & (ST_BUSY | ST_ISOLATE)) ||
-        (status & ST_RM_MASK) != rm) {
-        xil_printf("TPU is busy, isolated, or in a different mode.\r\n");
+        (status & ST_RM_MASK) != rm)
         return 0;
-    }
 
     host_enable();
     for (size_t row = 0; row < m; row += tile) {
@@ -282,25 +288,27 @@ static int multiply_tiled(const s32 *a, const s32 *b, MatrixSum *c,
 
             for (size_t inner = 0; inner < k; inner += tile) {
                 size_t depth = tile_extent(k - inner, tile);
+                s32 a[MAX_TILE][MAX_TILE] = {0};
+                s32 b[MAX_TILE][MAX_TILE] = {0};
+                XTime start, end;
 
-                /* RM operand memories retain values. Write zeros into every
-                 * padded position before starting each new tile. */
+                if (!load(ctx, row, col, inner, rows, depth, cols, a, b))
+                    goto finish;
+
+                if (core_ticks)
+                    XTime_GetTime(&start);
+                /* Overwrite every physical entry, including padding. */
                 for (size_t i = 0; i < tile; ++i) {
                     for (size_t j = 0; j < tile; ++j) {
-                        s32 av = i < rows && j < depth
-                               ? a[(row + i) * k + inner + j] : 0;
-                        s32 bv = i < depth && j < cols
-                               ? b[(inner + i) * n + col + j] : 0;
-                        host_load_element(1, (u32)i, (u32)j, av);
-                        host_load_element(0, (u32)i, (u32)j, bv);
+                        host_load_element(1, (u32)i, (u32)j, a[i][j]);
+                        host_load_element(0, (u32)i, (u32)j, b[i][j]);
                     }
                 }
 
-                /* DONE may still be latched from the preceding tile. */
                 u32 epoch = (host_meta() & HM_EPOCH) ^ HM_EPOCH;
                 host_start();
                 if (!host_wait_tile(rm, tile, epoch))
-                    goto failed;
+                    goto finish;
 
                 for (size_t i = 0; i < rows; ++i) {
                     for (size_t j = 0; j < cols; ++j) {
@@ -309,24 +317,71 @@ static int multiply_tiled(const s32 *a, const s32 *b, MatrixSum *c,
                         if (!host_read_result(index, rm, &partial)) {
                             xil_printf("Invalid TPU readback at index %d.\r\n",
                                        (int)index);
-                            goto failed;
+                            goto finish;
                         }
                         sums[i][j] = sum_add(sums[i][j], partial);
                     }
                 }
+                if (core_ticks) {
+                    XTime_GetTime(&end);
+                    *core_ticks += end - start;
+                }
             }
 
-            for (size_t i = 0; i < rows; ++i)
-                for (size_t j = 0; j < cols; ++j)
-                    c[(row + i) * n + col + j] = sums[i][j];
+            if (!save(ctx, row, col, rows, cols, sums))
+                goto finish;
         }
     }
-    host_disable();
-    return 1;
+    ok = 1;
 
-failed:
+finish:
     host_disable();
-    return 0;
+    return ok;
+}
+
+typedef struct {
+    const s32 *a;
+    const s32 *b;
+    MatrixSum *c;
+    size_t k;
+    size_t n;
+} MatrixBuffers;
+
+static int load_buffers(void *ctx, size_t row, size_t col, size_t inner,
+                        size_t rows, size_t depth, size_t cols,
+                        s32 a[MAX_TILE][MAX_TILE], s32 b[MAX_TILE][MAX_TILE])
+{
+    const MatrixBuffers *job = ctx;
+    for (size_t i = 0; i < rows; ++i)
+        for (size_t j = 0; j < depth; ++j)
+            a[i][j] = job->a[(row + i) * job->k + inner + j];
+    for (size_t i = 0; i < depth; ++i)
+        for (size_t j = 0; j < cols; ++j)
+            b[i][j] = job->b[(inner + i) * job->n + col + j];
+    return 1;
+}
+
+static int save_buffers(void *ctx, size_t row, size_t col, size_t rows,
+                        size_t cols, MatrixSum c[MAX_TILE][MAX_TILE])
+{
+    const MatrixBuffers *job = ctx;
+    for (size_t i = 0; i < rows; ++i)
+        for (size_t j = 0; j < cols; ++j)
+            job->c[(row + i) * job->n + col + j] = c[i][j];
+    return 1;
+}
+
+static int multiply_tiled(const s32 *a, const s32 *b, MatrixSum *c,
+                          size_t m, size_t k, size_t n, u32 rm)
+{
+    MatrixBuffers buffers = {a, b, c, k, n};
+    u32 status = XGpio_DiscreteRead(&GpioCmd, 2);
+    if (!host_tile_size(rm) || (status & (ST_BUSY | ST_ISOLATE)) ||
+        (status & ST_RM_MASK) != rm) {
+        xil_printf("TPU is busy, isolated, or in a different mode.\r\n");
+        return 0;
+    }
+    return execute_tiles(m, k, n, rm, &buffers, load_buffers, save_buffers, NULL);
 }
 
 static MatrixSum reference_element(const s32 *a, const s32 *b,
@@ -618,7 +673,7 @@ static int pcap_load_partial(UINTPTR addr, u32 size_bytes)
     u32 timeout;
     int status;
 
-    if ((addr & 3U) || (size_bytes & 3U))
+    if ((addr & 3U) || !size_bytes || (size_bytes & 3U))
         return XST_FAILURE;
 
     words = size_bytes / 4U;
@@ -633,7 +688,8 @@ static int pcap_load_partial(UINTPTR addr, u32 size_bytes)
     XDcfg_IntrClear(&Dcfg,
                     XDCFG_IXR_PCFG_DONE_MASK |
                     XDCFG_IXR_D_P_DONE_MASK |
-                    XDCFG_IXR_DMA_DONE_MASK);
+                    XDCFG_IXR_DMA_DONE_MASK |
+                    XDCFG_IXR_ERROR_FLAGS_MASK);
 
     status_reg = XDcfg_ReadReg(Dcfg.Config.BaseAddr, XDCFG_STATUS_OFFSET);
     if (status_reg & XDCFG_STATUS_DMA_CMD_Q_F_MASK)
@@ -652,6 +708,8 @@ static int pcap_load_partial(UINTPTR addr, u32 size_bytes)
     timeout = 100000000U;
     do {
         intr = XDcfg_IntrGetStatus(&Dcfg);
+        if (intr & XDCFG_IXR_ERROR_FLAGS_MASK)
+            return XST_FAILURE;
         if (intr & XDCFG_IXR_DMA_DONE_MASK)
             break;
     } while (--timeout);
@@ -664,6 +722,8 @@ static int pcap_load_partial(UINTPTR addr, u32 size_bytes)
     timeout = 100000000U;
     do {
         intr = XDcfg_IntrGetStatus(&Dcfg);
+        if (intr & XDCFG_IXR_ERROR_FLAGS_MASK)
+            return XST_FAILURE;
         if (intr & XDCFG_IXR_D_P_DONE_MASK)
             break;
     } while (--timeout);
@@ -673,6 +733,313 @@ static int pcap_load_partial(UINTPTR addr, u32 size_bytes)
 
     xil_printf("*** PCAP PARTIAL RECONFIGURATION COMPLETE ***\r\n");
     return XST_SUCCESS;
+}
+
+/* The optional assembly file places all three compatible PCAP images in
+ * the ELF's DDR-backed .rodata, so a single application load stages them.
+ */
+#ifdef TPU_EMBED_PARTIALS
+extern const u8 tpu_int8_start[], tpu_int8_end[];
+extern const u8 tpu_int16_start[], tpu_int16_end[];
+extern const u8 tpu_int32_start[], tpu_int32_end[];
+#endif
+
+typedef struct {
+    UINTPTR addr;
+    u32 size;
+} PartialImage;
+
+static PartialImage partial_images[3];
+static u64 switch_estimate_us[3] = {35000U, 35000U, 35000U};
+
+static void init_partial_images(void)
+{
+#ifdef TPU_EMBED_PARTIALS
+    const u8 *starts[] = {tpu_int8_start, tpu_int16_start, tpu_int32_start};
+    const u8 *ends[] = {tpu_int8_end, tpu_int16_end, tpu_int32_end};
+    for (u32 rm = 0; rm < 3U; ++rm) {
+        UINTPTR start = (UINTPTR)starts[rm];
+        UINTPTR end = (UINTPTR)ends[rm];
+        if (end > start && end - start <= UINT32_MAX &&
+            !(start & 63U) && !((end - start) & 3U)) {
+            partial_images[rm].addr = start;
+            partial_images[rm].size = (u32)(end - start);
+        }
+    }
+#endif
+}
+
+static u64 ticks_to_us(u64 ticks)
+{
+    return ticks / COUNTS_PER_SECOND * 1000000U +
+           (ticks % COUNTS_PER_SECOND) * 1000000U / COUNTS_PER_SECOND;
+}
+
+static int activate_rm(u32 rm, PartialImage image, u64 *switch_us)
+{
+    u32 status = XGpio_DiscreteRead(&GpioCmd, 2);
+    XTime start, now;
+
+    *switch_us = 0U;
+    if (status & (ST_BUSY | ST_ISOLATE))
+        return 0;
+    if ((status & ST_RM_MASK) == rm && (status & ST_READY))
+        return 1;
+    if (!image.size)
+        return 0;
+
+    XTime_GetTime(&start);
+    host_disable();
+    XGpio_DiscreteWrite(&GpioCmd, 1, CMD_ISOLATE);
+    if (pcap_load_partial(image.addr, image.size) != XST_SUCCESS)
+        return 0;
+
+    XGpio_DiscreteWrite(&GpioCmd, 1, 0U);
+    do {
+        status = XGpio_DiscreteRead(&GpioCmd, 2);
+        XTime_GetTime(&now);
+        if ((status & (ST_RM_MASK | ST_READY | ST_BUSY | ST_ISOLATE)) ==
+            (rm | ST_READY)) {
+            *switch_us = ticks_to_us(now - start);
+            return 1;
+        }
+    } while (now - start < COUNTS_PER_SECOND);
+
+    XGpio_DiscreteWrite(&GpioCmd, 1, CMD_ISOLATE);
+    return 0;
+}
+
+enum {
+    API_LINE_CAPACITY = 2 * MAX_TILE * MAX_TILE * 12 + 32,
+    API_BAUD = 115200
+};
+
+typedef struct {
+    s32 m, k, n, batches, lo, hi;
+    s32 batch;
+    char line[API_LINE_CAPACITY];
+    const char *error;
+} ApiJob;
+
+static int api_discard_input;
+
+static int api_read_line(char *line, size_t capacity)
+{
+    size_t size = 0;
+    int overflow = 0;
+    XTime start, now;
+    XTime_GetTime(&start);
+
+    for (;;) {
+        XTime_GetTime(&now);
+        if (now - start >= (u64)COUNTS_PER_SECOND * 5U) {
+            api_discard_input = 1;
+            return 0;
+        }
+        if (!XUartPs_IsReceiveData(STDIN_BASEADDRESS))
+            continue;
+
+        unsigned char ch = (unsigned char)inbyte();
+        if (ch == '\n') {
+            line[size] = '\0';
+            return !overflow;
+        }
+        if (ch == '\r')
+            continue;
+        if (ch == '\0' || size + 1 >= capacity)
+            overflow = 1;
+        else if (!overflow)
+            line[size++] = (char)ch;
+    }
+}
+
+static int api_int(const char **cursor, s32 *value)
+{
+    const char *start = *cursor;
+    char *end;
+    long parsed;
+
+    while (isspace((unsigned char)*start))
+        ++start;
+    errno = 0;
+    parsed = strtol(start, &end, 10);
+    if (start == end || errno == ERANGE || parsed < INT32_MIN ||
+        parsed > INT32_MAX || (*end && !isspace((unsigned char)*end)))
+        return 0;
+    *cursor = end;
+    *value = (s32)parsed;
+    return 1;
+}
+
+static int api_end(const char *cursor)
+{
+    while (isspace((unsigned char)*cursor))
+        ++cursor;
+    return *cursor == '\0';
+}
+
+static int api_load_tile(void *ctx, size_t row, size_t col, size_t inner,
+                         size_t rows, size_t depth, size_t cols,
+                         s32 a[MAX_TILE][MAX_TILE], s32 b[MAX_TILE][MAX_TILE])
+{
+    ApiJob *job = ctx;
+    xil_printf("\r\n@TILE %d %d %d %d %d %d %d\r\n", (int)job->batch,
+               (int)row, (int)col, (int)inner, (int)rows, (int)depth, (int)cols);
+
+    if (!api_read_line(job->line, sizeof(job->line))) {
+        job->error = "tile_frame_timeout_or_too_long";
+        return 0;
+    }
+    if (strcmp(job->line, "@CANCEL") == 0) {
+        job->error = "cancelled";
+        return 0;
+    }
+    job->error = "invalid_tile_payload";
+    if (strncmp(job->line, "@DATA ", 6) != 0)
+        return 0;
+
+    const char *cursor = job->line + 6;
+    for (size_t i = 0; i < rows; ++i) {
+        for (size_t j = 0; j < depth; ++j) {
+            if (!api_int(&cursor, &a[i][j]) || a[i][j] < job->lo || a[i][j] > job->hi)
+                return 0;
+        }
+    }
+    for (size_t i = 0; i < depth; ++i) {
+        for (size_t j = 0; j < cols; ++j) {
+            if (!api_int(&cursor, &b[i][j]) || b[i][j] < job->lo || b[i][j] > job->hi)
+                return 0;
+        }
+    }
+    if (!api_end(cursor))
+        return 0;
+    job->error = "accelerator_failed";
+    return 1;
+}
+
+static int api_save_tile(void *ctx, size_t row, size_t col, size_t rows,
+                         size_t cols, MatrixSum c[MAX_TILE][MAX_TILE])
+{
+    const ApiJob *job = ctx;
+    xil_printf("\r\n@OUT %d %d %d %d %d", (int)job->batch,
+               (int)row, (int)col, (int)rows, (int)cols);
+    for (size_t i = 0; i < rows; ++i) {
+        for (size_t j = 0; j < cols; ++j) {
+            xil_printf(" ");
+            print_sum(c[i][j]);
+        }
+    }
+    xil_printf("\r\n");
+    return 1;
+}
+
+static u32 choose_rm(const ApiJob *job, u32 active)
+{
+    u32 required = 0;
+    u32 selected = 3U;
+    double best = 0;
+
+    if (job->lo < INT16_MIN || job->hi > INT16_MAX)
+        required = 2U;
+    else if (job->lo < INT8_MIN || job->hi > INT8_MAX)
+        required = 1U;
+
+    for (u32 rm = required; rm < 3U; ++rm) {
+        if (rm != active && !partial_images[rm].size)
+            continue;
+        u32 tile = (u32)host_tile_size(rm);
+        u32 row_tiles = ((u32)job->m + tile - 1U) / tile;
+        u32 col_tiles = ((u32)job->n + tile - 1U) / tile;
+        u32 inner_tiles = ((u32)job->k + tile - 1U) / tile;
+        double pairs = (double)row_tiles * col_tiles * inner_tiles;
+        double words = (double)job->m * job->k * col_tiles +
+                       (double)job->n * job->k * row_tiles;
+        /* Estimate only the mode-dependent UART bytes and AXI tile work.
+         * Use the latest measured PCAP cost for each destination. */
+        double cost = job->batches * ((pairs * 32.0 + words * 5.0) *
+                      (10000000.0 / API_BAUD) + pairs * tile * tile);
+        if (rm != active)
+            cost += (double)switch_estimate_us[rm];
+
+        if (selected == 3U || cost < best || (cost == best && rm == active)) {
+            selected = rm;
+            best = cost;
+        }
+    }
+    return selected;
+}
+
+static void api_print_u64(u64 value)
+{
+    MatrixSum sum = {{(u32)value, (u32)(value >> 32), 0U}};
+    print_sum(sum);
+}
+
+static void serve_api_request(void)
+{
+    ApiJob job;
+    u32 status = XGpio_DiscreteRead(&GpioCmd, 2);
+    u32 active = status & ST_RM_MASK;
+    u64 core_ticks = 0;
+    u64 switch_us;
+
+    if (!api_read_line(job.line, sizeof(job.line))) {
+        xil_printf("\r\n@ERR command_frame_timeout_or_too_long\r\n");
+        return;
+    }
+    if (strcmp(job.line, "INFO") == 0) {
+        u32 installed = 0;
+        for (u32 rm = 0; rm < 3U; ++rm)
+            if (partial_images[rm].size)
+                installed |= 1U << rm;
+        xil_printf("\r\n@INFO 1 %d %d %d\r\n", (int)active, (int)installed,
+                   !!(status & ST_ISOLATE));
+        return;
+    }
+    if (strncmp(job.line, "MATMUL ", 7) != 0) {
+        xil_printf("\r\n@ERR unsupported_operation\r\n");
+        return;
+    }
+    const char *cursor = job.line + 7;
+    if (!api_int(&cursor, &job.m) || !api_int(&cursor, &job.k) ||
+        !api_int(&cursor, &job.n) || !api_int(&cursor, &job.batches) ||
+        !api_int(&cursor, &job.lo) || !api_int(&cursor, &job.hi) ||
+        !api_end(cursor) || job.m <= 0 || job.k <= 0 || job.n <= 0 ||
+        job.batches <= 0 || job.lo > job.hi) {
+        xil_printf("\r\n@ERR invalid_matmul_header\r\n");
+        return;
+    }
+    if (status & (ST_BUSY | ST_ISOLATE)) {
+        xil_printf("\r\n@ERR accelerator_busy_or_isolated\r\n");
+        return;
+    }
+    u32 rm = choose_rm(&job, active);
+    if (rm >= 3U) {
+        xil_printf("\r\n@ERR no_compatible_rm\r\n");
+        return;
+    }
+    if (!activate_rm(rm, partial_images[rm], &switch_us)) {
+        xil_printf("\r\n@ERR reconfiguration_failed\r\n");
+        return;
+    }
+    if (switch_us)
+        switch_estimate_us[rm] = switch_us;
+
+    xil_printf("\r\n@RUN %d %d\r\n", (int)rm, host_tile_size(rm));
+    for (job.batch = 0; job.batch < job.batches; ++job.batch) {
+        job.error = "accelerator_failed";
+        if (!execute_tiles((size_t)job.m, (size_t)job.k, (size_t)job.n, rm,
+                           &job, api_load_tile, api_save_tile, &core_ticks)) {
+            xil_printf("\r\n@ERR %s\r\n", job.error);
+            return;
+        }
+    }
+
+    xil_printf("\r\n@OK ");
+    api_print_u64(switch_us);
+    xil_printf(" ");
+    api_print_u64(ticks_to_us(core_ticks));
+    xil_printf("\r\n");
 }
 
 int main(void)
@@ -710,8 +1077,10 @@ int main(void)
         return XST_FAILURE;
     }
 
+    init_partial_images();
     xil_printf("PCAP initialized.\r\n");
     xil_printf("\r\nCommands:\r\n");
+    xil_printf("  @INFO / @MATMUL = TPU UART API\r\n");
     xil_printf("  p = compact status\r\n");
     xil_printf("  t = deterministic PL self-test\r\n");
     xil_printf("  m = FULL matrix test via AXI\r\n");
@@ -726,7 +1095,16 @@ int main(void)
         xil_printf("\r\n> ");
         do {
             ch = inbyte();
+            if (api_discard_input) {
+                if (ch == '\n')
+                    api_discard_input = 0;
+                ch = ' ';
+            }
         } while (isspace((unsigned char)ch));
+        if (ch == '@') {
+            serve_api_request();
+            continue;
+        }
         xil_printf("%c\r\n", ch);
 
         switch (ch) {
@@ -766,21 +1144,18 @@ int main(void)
             xil_printf("RP RELEASED\r\n");
             break;
 
-        case '3':
-            host_disable();
-            xil_printf("Switching to INT32 / 2x2 through PCAP...\r\n");
-            XGpio_DiscreteWrite(&GpioCmd, 1, CMD_ISOLATE);
-
-            if (pcap_load_partial(INT32_PARTIAL_ADDR,
-                                  INT32_PARTIAL_SIZE) != XST_SUCCESS) {
-                xil_printf("*** PCAP LOAD FAILED ***\r\n");
+        case '3': {
+            PartialImage image = partial_images[2];
+            u64 elapsed;
+            if (!image.size)
+                image = (PartialImage){INT32_PARTIAL_ADDR, INT32_PARTIAL_SIZE};
+            if (!activate_rm(2U, image, &elapsed)) {
+                xil_printf("*** PCAP LOAD OR RM VERIFICATION FAILED ***\r\n");
                 break;
             }
-
-            XGpio_DiscreteWrite(&GpioCmd, 1, 0U);
-            xil_printf("RP released\r\n");
             print_status(XGpio_DiscreteRead(&GpioCmd, 2));
             break;
+        }
 
         default:
             xil_printf("Unknown command\r\n");
