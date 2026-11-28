@@ -72,7 +72,19 @@ or a fixed DDR address for the embedded images. DDR loses state without power.
 For unattended startup, configure the board's boot image to load the full
 INT8 bitstream and this ELF at power-on.
 
-## Run the demo
+## Present the live demo
+
+Run `python software/tpu_dashboard.py COM3` after loading the full INT8 image
+and firmware ELF. Use the ZedBoard's actual COM port and close PuTTY first.
+The dashboard uses Tkinter and the same pyserial dependency as the CLI.
+
+Click **Run live demo**. Each row shows the operand range, selected precision,
+PCAP time, accelerator time and host round-trip time. The shape stays the
+same across jobs so the audience can see how the changing value range affects
+the scheduler. The dashboard reads the resident RM back after each job and
+compares all 126 outputs with Python. Keep the CLI below as a fallback.
+
+## Run the CLI demo
 
 ~~~text
 python -m pip install pyserial
