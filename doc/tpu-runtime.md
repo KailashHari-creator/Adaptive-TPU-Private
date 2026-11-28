@@ -72,6 +72,21 @@ or a fixed DDR address for the embedded images. DDR loses state without power.
 For unattended startup, configure the board's boot image to load the full
 INT8 bitstream and this ELF at power-on.
 
+## Run a random matrix job
+
+~~~text
+py -3 software/tpu_matmul.py COM3 9 11 7 --bits 8 --seed 42 --trace-tiles --verify
+~~~
+
+The three dimensions are M, K, N for A(M × K) and B(K × N). The script
+prints the actual signed input width, minimum supported input precision,
+array selected by the board, tile counts, timings and output matrix.
+Use --show-inputs to print A and B and --trace-tiles to show the
+zero-based matrix slices that contribute to each C tile. Use --bits 16
+or --bits 32 to generate random operands that require those classes.
+The existing scheduler can choose a wider resident array for a small
+job if switching would cost more. Use --verify for an exact Python comparison.
+
 ## Run the demo
 
 ~~~text
